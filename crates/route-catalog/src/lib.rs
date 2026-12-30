@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use proxy_core::{NodeRegion, ParsedSubscription, ProxyNode, ProxyProtocol};
+use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -189,9 +189,9 @@ fn snapshot_from_state(
 }
 
 fn stable_route_id(node: &ProxyNode) -> Uuid {
-    let digest = Sha256::digest(node.uri.expose().as_bytes());
+    let digest = digest(&SHA256, node.uri.expose().as_bytes());
     let mut bytes = [0_u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
+    bytes.copy_from_slice(&digest.as_ref()[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
@@ -205,6 +205,16 @@ mod tests {
     const US_NODE: &str =
         "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=reality#US-test";
     const JP_NODE: &str = "hysteria2://password@example.net:8443?sni=example.net#JP-test";
+
+    #[test]
+    fn stable_route_id_crosses_the_same_uuid_version_and_variant_bits() {
+        let parsed = parse_subscription(US_NODE.as_bytes()).expect("subscription");
+        let node = parsed.candidates.first().expect("node");
+        assert_eq!(
+            stable_route_id(node).to_string(),
+            "f446f284-3a8f-5dd6-8160-27328b586ff4"
+        );
+    }
 
     #[test]
     fn catalog_assigns_stable_ids_and_keeps_node_credentials_redacted() {

@@ -237,15 +237,26 @@ fn retain_preferred_app(apps: &mut Vec<DesktopApp>) {
 #[cfg(target_os = "macos")]
 fn detect_macos_apps() -> Result<Vec<DesktopApp>, DiscoveryError> {
     let mut candidates = macos_known_candidates();
-    candidates.extend(macos_spotlight_candidates());
-    candidates.extend(macos_running_candidates());
+    let (spotlight, running) = macos_dynamic_candidates();
+    candidates.extend(spotlight);
+    candidates.extend(running);
 
     let mut seen = HashSet::new();
+    let mut seen_bundle_paths = HashSet::new();
+    let mut seen_bundle_inodes = HashSet::new();
     let mut apps = Vec::new();
     for candidate in candidates {
         let Some(bundle_path) = normalize_macos_bundle_path(&candidate) else {
             continue;
         };
+        if !seen_bundle_paths.insert(bundle_path.clone()) {
+            continue;
+        }
+        if let Some(inode) = fs_identity_key(&bundle_path) {
+            if !seen_bundle_inodes.insert(inode) {
+                continue;
+            }
+        }
         if let Ok(Some(app)) = inspect_macos_bundle(&bundle_path) {
             let identity = macos_app_identity(&app);
             if !seen.insert(identity) {
@@ -260,16 +271,45 @@ fn detect_macos_apps() -> Result<Vec<DesktopApp>, DiscoveryError> {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_dynamic_candidates() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let queries = [
+        r#"kMDItemCFBundleIdentifier == "com.openai.codex""#,
+        r#"kMDItemCFBundleIdentifier == "com.openai.chatgpt""#,
+        r#"kMDItemFSName == "ChatGPT.app""#,
+        r#"kMDItemFSName == "Codex.app""#,
+    ];
+    std::thread::scope(|scope| {
+        let spotlight_handles = queries
+            .iter()
+            .map(|query| scope.spawn(move || macos_spotlight_query(query)))
+            .collect::<Vec<_>>();
+        let running_handle = scope.spawn(macos_running_candidates);
+        let mut spotlight = Vec::new();
+        for handle in spotlight_handles {
+            spotlight.extend(handle.join().unwrap_or_default());
+        }
+        let running = running_handle.join().unwrap_or_default();
+        (spotlight, running)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn fs_identity_key(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(target_os = "macos")]
 fn macos_app_identity(app: &DesktopApp) -> String {
     fs_identity(&app.executable_path).unwrap_or_else(|| app.install_path.to_ascii_lowercase())
 }
 
 #[cfg(target_os = "macos")]
 fn fs_identity(path: &str) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = std::fs::metadata(path).ok()?;
-    Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+    let (dev, ino) = fs_identity_key(Path::new(path))?;
+    Some(format!("{dev}:{ino}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -291,30 +331,19 @@ fn macos_known_candidates() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_spotlight_candidates() -> Vec<PathBuf> {
-    let queries = [
-        r#"kMDItemCFBundleIdentifier == "com.openai.codex""#,
-        r#"kMDItemCFBundleIdentifier == "com.openai.chatgpt""#,
-        r#"kMDItemFSName == "ChatGPT.app""#,
-        r#"kMDItemFSName == "Codex.app""#,
-    ];
-    let mut candidates = Vec::new();
-    for query in queries {
-        let Ok(output) = Command::new("mdfind").arg(query).output() else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        candidates.extend(
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(PathBuf::from),
-        );
+fn macos_spotlight_query(query: &str) -> Vec<PathBuf> {
+    let Ok(output) = Command::new("mdfind").arg(query).output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
     }
-    candidates
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -602,12 +631,17 @@ pub fn normalize_windows_candidate(candidate: &str) -> Option<String> {
     Some(normalized)
 }
 
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value.len() >= prefix.len()
+        && value.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 #[must_use]
 pub fn infer_windows_app_id(app_path: &str) -> Option<String> {
-    let cleaned = app_path.trim().trim_matches('"').replace('/', "\\");
-    for part in cleaned.split('\\') {
-        let lower = part.to_ascii_lowercase();
-        if (!lower.starts_with("openai.codex_") && !lower.starts_with("openai.chatgpt_"))
+    let cleaned = app_path.trim().trim_matches('"');
+    for part in cleaned.split(['/', '\\']) {
+        if (!starts_with_ignore_ascii_case(part, "openai.codex_")
+            && !starts_with_ignore_ascii_case(part, "openai.chatgpt_"))
             || !part.contains("__")
         {
             continue;

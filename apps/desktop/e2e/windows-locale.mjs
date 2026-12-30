@@ -186,7 +186,19 @@ class WebDriverClient {
   }
 
   async click(elementId) {
-    await this.request("POST", `/element/${encodeURIComponent(elementId)}/click`, {});
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      try {
+        await this.request("POST", `/element/${encodeURIComponent(elementId)}/click`, {});
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!message.includes("element not interactable") || Date.now() >= deadline) {
+          throw error;
+        }
+        await delay(100);
+      }
+    }
   }
 
   async text(elementId) {

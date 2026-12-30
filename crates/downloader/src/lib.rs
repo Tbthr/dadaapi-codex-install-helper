@@ -16,7 +16,7 @@ use reqwest::{
     header::{HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE},
     Client, Response, StatusCode,
 };
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use thiserror::Error;
 use tokio::{
     fs::{self, File, OpenOptions},
@@ -25,7 +25,7 @@ use tokio::{
 };
 use url::Url;
 
-const HASH_BUFFER_SIZE: usize = 64 * 1024;
+const HASH_BUFFER_SIZE: usize = 256 * 1024;
 const RESUME_METADATA_MAGIC: &[u8; 8] = b"DADAD001";
 const MAX_VALIDATOR_LENGTH: usize = 8 * 1024;
 
@@ -771,7 +771,14 @@ fn encode_resume_metadata(
 }
 
 fn url_hash(url: &Url) -> [u8; 32] {
-    Sha256::digest(url.as_str().as_bytes()).into()
+    sha256_bytes(url.as_str().as_bytes())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&SHA256, bytes);
+    let mut output = [0_u8; 32];
+    output.copy_from_slice(digest.as_ref());
+    output
 }
 
 fn metadata_temp_path(metadata_path: &Path) -> PathBuf {
@@ -923,7 +930,7 @@ async fn hash_file(
 ) -> Result<[u8; 32], DownloadError> {
     let mut file = File::open(path).await?;
     let mut buffer = vec![0_u8; HASH_BUFFER_SIZE];
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
 
     loop {
         ensure_not_cancelled(cancellation)?;
@@ -934,7 +941,10 @@ async fn hash_file(
         hasher.update(&buffer[..bytes_read]);
     }
 
-    Ok(hasher.finalize().into())
+    let digest = hasher.finish();
+    let mut output = [0_u8; 32];
+    output.copy_from_slice(digest.as_ref());
+    Ok(output)
 }
 
 fn verify_checksum(expected: Option<[u8; 32]>, actual: [u8; 32]) -> Result<(), DownloadError> {
@@ -990,7 +1000,6 @@ mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use sha2::{Digest, Sha256};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -1325,7 +1334,7 @@ mod tests {
     }
 
     fn digest(body: &[u8]) -> [u8; 32] {
-        Sha256::digest(body).into()
+        sha256_bytes(body)
     }
 
     async fn seed_etag_metadata(url: &Url, target: &Path) {
@@ -1773,5 +1782,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(length, Some(body.len() as u64));
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -p downloader perf_hash_file_64mb -- --ignored --nocapture"]
+    fn perf_hash_file_64mb() {
+        let directory =
+            std::env::temp_dir().join(format!("dada-hash-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("benchmark directory");
+        let path = directory.join("payload.bin");
+        let payload = vec![0x5a_u8; 64 * 1024 * 1024];
+        std::fs::write(&path, &payload).expect("benchmark payload");
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let cancellation = DownloadCancellation::new();
+        let mut best = u128::MAX;
+        for _ in 0..5 {
+            let elapsed = runtime.block_on(async {
+                let started = std::time::Instant::now();
+                let digest = hash_file(&path, &cancellation).await.expect("hash file");
+                std::hint::black_box(digest);
+                started.elapsed()
+            });
+            best = best.min(elapsed.as_nanos());
+        }
+        println!("downloader/hash_file_64mb\t{best:.1}");
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

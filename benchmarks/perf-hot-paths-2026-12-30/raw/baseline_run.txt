@@ -1,0 +1,15 @@
+== proxy_hot_paths_bench ==
+proxy/parse_subscription_plain_500	1085544.4
+proxy/parse_subscription_base64_500	1285357.2
+proxy/parse_node_connection_config_500	1732029.2
+proxy/classify_region_500	317685.3
+== discovery_hot_paths_bench ==
+discovery/normalize_windows_candidate_3	165.3
+discovery/infer_windows_app_id	257.8
+discovery/detect_installed_apps	494485143.8
+== cli_hot_paths_bench ==
+cli/inspect_cli_tools	147163995.9
+== test-proxy_core perf_candidate_ordering_500 ==
+proxy/sort_candidates_500	39181042.0
+== test-downloader perf_hash_file_64mb ==
+downloader/hash_file_64mb	205028375

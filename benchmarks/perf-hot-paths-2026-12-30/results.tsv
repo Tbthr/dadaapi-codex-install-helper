@@ -1,0 +1,11 @@
+metric	before_min_ns	before_median_ns	after_min_ns	after_median_ns	speedup_min	speedup_median
+proxy/parse_subscription_plain_500	1080306.1	1082226.4	314161.0	314781.7	3.44	3.44
+proxy/parse_subscription_base64_500	1279699.7	1282740.3	515036.8	519547.9	2.48	2.47
+proxy/parse_node_connection_config_500	1733564.0	1737408.9	307084.0	308753.2	5.65	5.63
+proxy/classify_region_500	316399.1	316641.0	56478.6	56833.7	5.60	5.57
+discovery/normalize_windows_candidate_3	164.4	165.2	168.1	168.3	0.98	0.98
+discovery/infer_windows_app_id	257.6	259.8	207.5	208.8	1.24	1.24
+discovery/detect_installed_apps	506863702.1	508139468.8	117818254.2	118246952.1	4.30	4.30
+cli/inspect_cli_tools	138537575.0	139594595.8	78837025.0	79151566.6	1.76	1.76
+proxy/sort_candidates_500	39148916.0	39366000.0	350208.0	351875.0	111.79	111.87
+downloader/hash_file_64mb	204173333.0	204892125.0	34995000.0	35109333.0	5.83	5.84
