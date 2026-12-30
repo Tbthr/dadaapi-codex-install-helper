@@ -20,6 +20,7 @@ mod embedded_connector;
 mod http_connect;
 mod hysteria2_connector;
 mod node_config;
+mod uri_fast;
 mod vless_connector;
 
 pub use direct_selection::{
@@ -768,6 +769,44 @@ pub fn parse_subscription(payload: &[u8]) -> Result<ParsedSubscription, Subscrip
         if raw_line.is_empty() {
             continue;
         }
+        if let Some(uri) = uri_fast::parse_simple_uri(raw_line) {
+            let protocol = match uri.scheme {
+                "vless" => Some(ProxyProtocol::Vless),
+                "hysteria2" | "hy2" => Some(ProxyProtocol::Hysteria2),
+                _ => None,
+            };
+            if let (Some(protocol), false) = (protocol, uri.username.is_empty()) {
+                let name =
+                    decoded_fragment_text(uri.fragment).unwrap_or_else(|| format!("node-{index}"));
+                if is_metadata_name(&name) {
+                    parsed.rejected.push(RejectedNode {
+                        index,
+                        name: Some(name),
+                        reason: RejectionReason::Metadata,
+                    });
+                    continue;
+                }
+                let region = classify_region(&name);
+                if region.excluded_for_activation() {
+                    parsed.rejected.push(RejectedNode {
+                        index,
+                        name: Some(name),
+                        reason: RejectionReason::ExcludedRegion,
+                    });
+                    continue;
+                }
+                parsed.candidates.push(ProxyNode {
+                    index,
+                    name,
+                    protocol,
+                    region,
+                    server: uri.host.to_owned(),
+                    port: uri.port,
+                    uri: SecretNodeUri(raw_line.to_owned()),
+                });
+                continue;
+            }
+        }
         let Ok(url) = Url::parse(raw_line) else {
             parsed.rejected.push(RejectedNode {
                 index,
@@ -866,99 +905,187 @@ fn contains_supported_uri(value: &str) -> bool {
 }
 
 fn normalize_lines(value: &str) -> String {
-    value.replace("\r\n", "\n").replace('\r', "\n")
+    if !value.as_bytes().contains(&b'\r') {
+        return value.to_owned();
+    }
+    let mut output = String::with_capacity(value.len());
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\r' {
+            if characters.peek() == Some(&'\n') {
+                characters.next();
+            }
+            output.push('\n');
+        } else {
+            output.push(character);
+        }
+    }
+    output
 }
 
 fn decoded_fragment(url: &Url) -> Option<String> {
-    let fragment = url.fragment()?.trim();
+    decoded_fragment_text(url.fragment())
+}
+
+fn decoded_fragment_text(fragment: Option<&str>) -> Option<String> {
+    let fragment = fragment?.trim();
     if fragment.is_empty() {
         return None;
     }
-    percent_decode_str(fragment)
-        .decode_utf8()
-        .ok()
-        .map(|value| value.replace(['\r', '\n'], " ").trim().to_owned())
-        .filter(|value| !value.is_empty())
+    let decoded = percent_decode_str(fragment).decode_utf8().ok()?;
+    let replaced;
+    let decoded = if decoded.contains('\r') || decoded.contains('\n') {
+        replaced = decoded.replace(['\r', '\n'], " ");
+        replaced.as_str()
+    } else {
+        decoded.as_ref()
+    };
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[must_use]
 pub fn classify_region(name: &str) -> NodeRegion {
-    let lower = name.to_ascii_lowercase();
-    if contains_any(name, &['🇭', '港']) || lower.contains("hong kong") || has_token(&lower, "hk")
-    {
+    const HK: u16 = 1 << 0;
+    const CN: u16 = 1 << 1;
+    const JP: u16 = 1 << 2;
+    const US: u16 = 1 << 3;
+    const SG: u16 = 1 << 4;
+    const NL: u16 = 1 << 5;
+    const FR: u16 = 1 << 6;
+    const DE: u16 = 1 << 7;
+    const UK: u16 = 1 << 8;
+    const BR: u16 = 1 << 9;
+    const TOKENS: [(&[u8; 2], u16); 10] = [
+        (b"hk", HK),
+        (b"cn", CN),
+        (b"jp", JP),
+        (b"us", US),
+        (b"sg", SG),
+        (b"nl", NL),
+        (b"fr", FR),
+        (b"de", DE),
+        (b"uk", UK),
+        (b"br", BR),
+    ];
+
+    let mut stack = [0_u8; 192];
+    let lower_owned;
+    let lower: &[u8] = if name.len() <= stack.len() {
+        let bytes = name.as_bytes();
+        for (target, source) in stack.iter_mut().zip(bytes) {
+            *target = source.to_ascii_lowercase();
+        }
+        &stack[..bytes.len()]
+    } else {
+        lower_owned = name.to_ascii_lowercase();
+        lower_owned.as_bytes()
+    };
+
+    let mut token_mask = 0_u16;
+    let mut offset = 0;
+    while offset < lower.len() {
+        if !lower[offset].is_ascii_alphanumeric() {
+            offset += 1;
+            continue;
+        }
+        let start = offset;
+        while offset < lower.len() && lower[offset].is_ascii_alphanumeric() {
+            offset += 1;
+        }
+        if offset - start == 2 {
+            let token = &lower[start..offset];
+            for (needle, bit) in TOKENS {
+                if token == needle {
+                    token_mask |= bit;
+                }
+            }
+        }
+    }
+
+    let mut hk_character = false;
+    let mut taiwan_character = false;
+    let mut japan_character = false;
+    for character in name.chars() {
+        match character {
+            '🇭' | '港' => hk_character = true,
+            '台' => taiwan_character = true,
+            '日' => japan_character = true,
+            _ => {}
+        }
+    }
+    let bytes = name.as_bytes();
+    let contains = |needle: &str| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    };
+    let lower_contains = |needle: &[u8]| lower.windows(needle.len()).any(|window| window == needle);
+
+    if hk_character || lower_contains(b"hong kong") || token_mask & HK != 0 {
         return NodeRegion::HongKong;
     }
-    if name.contains("中国大陆")
-        || name.contains("大陆")
-        || name.contains("国内")
-        || name.contains("北京")
-        || name.contains("上海")
-        || name.contains("广州")
-        || name.contains("深圳")
-        || lower.contains("mainland china")
-        || has_token(&lower, "cn")
+    if contains("大陆")
+        || contains("国内")
+        || contains("北京")
+        || contains("上海")
+        || contains("广州")
+        || contains("深圳")
+        || lower_contains(b"mainland china")
+        || token_mask & CN != 0
     {
         return NodeRegion::MainlandChina;
     }
-    if name.contains('台') || name.contains("台湾") || lower.contains("taiwan") {
+    if taiwan_character || lower_contains(b"taiwan") {
         return NodeRegion::Taiwan;
     }
-    if name.contains('日') || lower.contains("japan") || has_token(&lower, "jp") {
+    if japan_character || lower_contains(b"japan") || token_mask & JP != 0 {
         return NodeRegion::Japan;
     }
-    if name.contains("美国")
-        || name.contains("洛杉矶")
-        || name.contains("纽约")
-        || name.contains("圣何塞")
-        || lower.contains("united states")
-        || has_token(&lower, "us")
+    if contains("美国")
+        || contains("洛杉矶")
+        || contains("纽约")
+        || contains("圣何塞")
+        || lower_contains(b"united states")
+        || token_mask & US != 0
     {
         return NodeRegion::UnitedStates;
     }
-    if name.contains("新加坡") || lower.contains("singapore") || has_token(&lower, "sg") {
+    if contains("新加坡") || lower_contains(b"singapore") || token_mask & SG != 0 {
         return NodeRegion::Singapore;
     }
-    if name.contains("荷兰") || lower.contains("netherlands") || has_token(&lower, "nl") {
+    if contains("荷兰") || lower_contains(b"netherlands") || token_mask & NL != 0 {
         return NodeRegion::Netherlands;
     }
-    if name.contains("法国") || lower.contains("france") || has_token(&lower, "fr") {
+    if contains("法国") || lower_contains(b"france") || token_mask & FR != 0 {
         return NodeRegion::France;
     }
-    if name.contains("德国") || lower.contains("germany") || has_token(&lower, "de") {
+    if contains("德国") || lower_contains(b"germany") || token_mask & DE != 0 {
         return NodeRegion::Germany;
     }
-    if name.contains("英国") || lower.contains("united kingdom") || has_token(&lower, "uk") {
+    if contains("英国") || lower_contains(b"united kingdom") || token_mask & UK != 0 {
         return NodeRegion::UnitedKingdom;
     }
-    if name.contains("巴西") || lower.contains("brazil") || has_token(&lower, "br") {
+    if contains("巴西") || lower_contains(b"brazil") || token_mask & BR != 0 {
         return NodeRegion::Brazil;
     }
     NodeRegion::Other
 }
 
-fn contains_any(value: &str, characters: &[char]) -> bool {
-    characters
-        .iter()
-        .any(|character| value.contains(*character))
-}
-
-fn has_token(value: &str, token: &str) -> bool {
-    value
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .any(|part| part == token)
-}
-
 fn is_metadata_name(name: &str) -> bool {
-    let normalized = name.trim().to_ascii_lowercase();
+    let trimmed = name.trim();
+    let starts_with_ascii = |prefix: &[u8]| {
+        trimmed.len() >= prefix.len()
+            && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
     name.contains("剩余流量")
         || name.contains("套餐到期")
         || name.contains("距离下次重置")
         || name.contains("官网")
         || name.contains("客服")
-        || normalized.starts_with("traffic")
-        || normalized.starts_with("expire")
+        || starts_with_ascii(b"traffic")
+        || starts_with_ascii(b"expire")
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,5 +1392,446 @@ mod tests {
         fn abort(&mut self) {
             self.state.lock().expect("fake proxy state").abort_calls += 1;
         }
+    }
+    fn reference_classify_region(name: &str) -> NodeRegion {
+        let lower = name.to_ascii_lowercase();
+        let contains_any = |value: &str, characters: &[char]| {
+            characters
+                .iter()
+                .any(|character| value.contains(*character))
+        };
+        let has_token = |value: &str, token: &str| {
+            value
+                .split(|character: char| !character.is_ascii_alphanumeric())
+                .any(|part| part == token)
+        };
+        if contains_any(name, &['🇭', '港'])
+            || lower.contains("hong kong")
+            || has_token(&lower, "hk")
+        {
+            return NodeRegion::HongKong;
+        }
+        if name.contains("中国大陆")
+            || name.contains("大陆")
+            || name.contains("国内")
+            || name.contains("北京")
+            || name.contains("上海")
+            || name.contains("广州")
+            || name.contains("深圳")
+            || lower.contains("mainland china")
+            || has_token(&lower, "cn")
+        {
+            return NodeRegion::MainlandChina;
+        }
+        if name.contains('台') || name.contains("台湾") || lower.contains("taiwan") {
+            return NodeRegion::Taiwan;
+        }
+        if name.contains('日') || lower.contains("japan") || has_token(&lower, "jp") {
+            return NodeRegion::Japan;
+        }
+        if name.contains("美国")
+            || name.contains("洛杉矶")
+            || name.contains("纽约")
+            || name.contains("圣何塞")
+            || lower.contains("united states")
+            || has_token(&lower, "us")
+        {
+            return NodeRegion::UnitedStates;
+        }
+        if name.contains("新加坡") || lower.contains("singapore") || has_token(&lower, "sg") {
+            return NodeRegion::Singapore;
+        }
+        if name.contains("荷兰") || lower.contains("netherlands") || has_token(&lower, "nl") {
+            return NodeRegion::Netherlands;
+        }
+        if name.contains("法国") || lower.contains("france") || has_token(&lower, "fr") {
+            return NodeRegion::France;
+        }
+        if name.contains("德国") || lower.contains("germany") || has_token(&lower, "de") {
+            return NodeRegion::Germany;
+        }
+        if name.contains("英国") || lower.contains("united kingdom") || has_token(&lower, "uk") {
+            return NodeRegion::UnitedKingdom;
+        }
+        if name.contains("巴西") || lower.contains("brazil") || has_token(&lower, "br") {
+            return NodeRegion::Brazil;
+        }
+        NodeRegion::Other
+    }
+
+    fn reference_is_metadata_name(name: &str) -> bool {
+        let normalized = name.trim().to_ascii_lowercase();
+        name.contains("剩余流量")
+            || name.contains("套餐到期")
+            || name.contains("距离下次重置")
+            || name.contains("官网")
+            || name.contains("客服")
+            || normalized.starts_with("traffic")
+            || normalized.starts_with("expire")
+    }
+
+    fn reference_decoded_fragment(url: &Url) -> Option<String> {
+        let fragment = url.fragment()?.trim();
+        if fragment.is_empty() {
+            return None;
+        }
+        percent_decode_str(fragment)
+            .decode_utf8()
+            .ok()
+            .map(|value| value.replace(['\r', '\n'], " ").trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn reference_parse_subscription(
+        payload: &[u8],
+    ) -> Result<ParsedSubscription, SubscriptionError> {
+        let text = decode_subscription_text(payload)?;
+        let mut parsed = ParsedSubscription::default();
+        for (offset, raw_line) in text.lines().enumerate() {
+            let index = offset + 1;
+            let raw_line = raw_line.trim();
+            if raw_line.is_empty() {
+                continue;
+            }
+            let Ok(url) = Url::parse(raw_line) else {
+                parsed.rejected.push(RejectedNode {
+                    index,
+                    name: None,
+                    reason: RejectionReason::InvalidNode,
+                });
+                continue;
+            };
+            let protocol = match url.scheme().to_ascii_lowercase().as_str() {
+                "vless" => ProxyProtocol::Vless,
+                "hysteria2" | "hy2" => ProxyProtocol::Hysteria2,
+                _ => {
+                    parsed.rejected.push(RejectedNode {
+                        index,
+                        name: reference_decoded_fragment(&url),
+                        reason: RejectionReason::UnsupportedProtocol,
+                    });
+                    continue;
+                }
+            };
+            let name = reference_decoded_fragment(&url).unwrap_or_else(|| format!("node-{index}"));
+            if reference_is_metadata_name(&name) {
+                parsed.rejected.push(RejectedNode {
+                    index,
+                    name: Some(name),
+                    reason: RejectionReason::Metadata,
+                });
+                continue;
+            }
+            let Some(port) = url.port() else {
+                parsed.rejected.push(RejectedNode {
+                    index,
+                    name: Some(name),
+                    reason: RejectionReason::InvalidNode,
+                });
+                continue;
+            };
+            if url.host_str().is_none() || url.username().is_empty() {
+                parsed.rejected.push(RejectedNode {
+                    index,
+                    name: Some(name),
+                    reason: RejectionReason::InvalidNode,
+                });
+                continue;
+            }
+            let region = reference_classify_region(&name);
+            if region.excluded_for_activation() {
+                parsed.rejected.push(RejectedNode {
+                    index,
+                    name: Some(name),
+                    reason: RejectionReason::ExcludedRegion,
+                });
+                continue;
+            }
+            parsed.candidates.push(ProxyNode {
+                index,
+                name,
+                protocol,
+                region,
+                server: url.host_str().unwrap_or_default().to_owned(),
+                port,
+                uri: SecretNodeUri(raw_line.to_owned()),
+            });
+        }
+        Ok(parsed)
+    }
+
+    fn subscription_signature(parsed: &ParsedSubscription) -> Vec<String> {
+        let mut signature = Vec::new();
+        for node in &parsed.candidates {
+            signature.push(format!(
+                "c|{}|{}|{:?}|{:?}|{}|{}|{}",
+                node.index,
+                node.name,
+                node.protocol,
+                node.region,
+                node.server,
+                node.port,
+                node.uri.expose()
+            ));
+        }
+        for node in &parsed.rejected {
+            signature.push(format!(
+                "r|{}|{:?}|{:?}",
+                node.index, node.name, node.reason
+            ));
+        }
+        signature
+    }
+
+    #[test]
+    fn region_and_metadata_classification_match_reference() {
+        let samples = [
+            "🇭🇰香港",
+            "HK-01 Premium",
+            "hk node",
+            "hkg is not hk",
+            "Hong Kong 01",
+            "中国大陆 北京",
+            "深圳国内",
+            "🇹🇼台湾",
+            "TW node",
+            "taiwan-hk",
+            "日本 Tokyo",
+            "JP-01",
+            "日-台",
+            "美国 洛杉矶",
+            "US node",
+            "us-east",
+            "🇺🇸 美国",
+            "新加坡 SG",
+            "荷兰 NL",
+            "法国 FR",
+            "德国 DE",
+            "英国 UK",
+            "巴西 BR",
+            "unknown",
+            "节点-HK-US-JP",
+            "剩余流量：100GB",
+            "  TRAFFIC left",
+            "Expire 2027",
+            "官网 https://example.com",
+            "expired traffic",
+            "",
+            "   ",
+            "ＡＢＣ",
+            "ｈｋ",
+            "café",
+            "节点nL",
+        ];
+        for sample in samples {
+            assert_eq!(
+                classify_region(sample),
+                reference_classify_region(sample),
+                "region mismatch for {sample:?}"
+            );
+            assert_eq!(
+                is_metadata_name(sample),
+                reference_is_metadata_name(sample),
+                "metadata mismatch for {sample:?}"
+            );
+        }
+        let atoms = [
+            "hk",
+            "HK",
+            "香港",
+            "🇭",
+            "Hong Kong",
+            "hong",
+            "kong",
+            "cn",
+            "大陆",
+            "国内",
+            "北京",
+            "台",
+            "台湾",
+            "TW",
+            "日",
+            "日本",
+            "jp",
+            "us",
+            "美国",
+            "洛杉矶",
+            "sg",
+            "新加坡",
+            "nl",
+            "荷兰",
+            "fr",
+            "法国",
+            "de",
+            "德国",
+            "uk",
+            "英国",
+            "br",
+            "巴西",
+            "traffic",
+            "expire",
+            "剩余流量",
+            "官网",
+            "客服",
+            "-",
+            " ",
+            "_",
+            "1",
+            "x",
+            "é",
+        ];
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        for _ in 0..2000 {
+            let mut name = String::new();
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let parts = (seed >> 33) % 5 + 1;
+            for _ in 0..parts {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                name.push_str(atoms[(seed >> 33) as usize % atoms.len()]);
+            }
+            assert_eq!(
+                classify_region(&name),
+                reference_classify_region(&name),
+                "region mismatch for {name:?}"
+            );
+            assert_eq!(
+                is_metadata_name(&name),
+                reference_is_metadata_name(&name),
+                "metadata mismatch for {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_parser_fast_path_matches_reference() {
+        let lines = [
+            "vless://00000000-0000-0000-0000-000000000001@node1.example.com:443?security=tls&type=ws&path=%2Fws&host=edge.example.com&sni=edge.example.com#%F0%9F%87%AF%F0%9F%87%B5-%E6%97%A5%E6%9C%AC-1",
+            "vless://00000000-0000-0000-0000-000000000002@node2.example.com:443?security=reality&type=tcp&sni=www.example.com&fp=chrome&pbk=key&sid=abcd&flow=xtls-rprx-vision#US-Reality",
+            "hysteria2://secret@edge.example.net:8443?sni=edge.example.net&obfs=salamander&obfs-password=obfs&mport=20000-30000#荷兰-1",
+            "hy2://user:pass@1.2.3.4:443?insecure=1#Node",
+            "vless://00000000-0000-0000-0000-000000000003@example.com:443#剩余流量：10GB",
+            "vless://00000000-0000-0000-0000-000000000004@example.com:443#%E9%A6%99%E6%B8%AF",
+            "vless://00000000-0000-0000-0000-000000000005@example.com:443#%FF%FE",
+            "vless://00000000-0000-0000-0000-000000000006@example.com:443#%20%20",
+            "vless://00000000-0000-0000-0000-000000000007@example.com:443#a%0D%0Ab",
+            "vless://00000000-0000-0000-0000-000000000008@example.com:443#",
+            "vless://00000000-0000-0000-0000-000000000009@example.com#no-port",
+            "vless://00000000-0000-0000-0000-000000000010@example.com:443",
+            "VLESS://00000000-0000-0000-0000-000000000011@example.com:443#upper-scheme",
+            "vless://00000000-0000-0000-0000-000000000012@EXAMPLE.COM:443#upper-host",
+            "vless://00000000-0000-0000-0000-000000000013@[2001:db8::1]:443#ipv6",
+            "vless://00000000-0000-0000-0000-000000000014@example.com:0443#leading-zero",
+            "vless://00000000-0000-0000-0000-000000000015@example.com:443?x=%FF#bad-query",
+            "vless://:pass@example.com:443#empty-user",
+            "vless://user@user@example.com:443#double-at",
+            "ss://abc@example.com:443#unsupported",
+            "https://example.com/path#unsupported-https",
+            "not a url",
+            "   ",
+            "vless://00000000-0000-0000-0000-000000000016@node.example.com:443?security=tls&type=ws&path=%2F#  日本  ",
+            "hysteria2://p%40ss@example.org:443?sni=example.org&insecure=TRUE#新加坡",
+            "vless://00000000-0000-0000-0000-000000000017@example.com:443#香港 日本",
+            "vless://00000000-0000-0000-0000-000000000018@example.com:443#日本 香港",
+            "vless://00000000-0000-0000-0000-000000000019@example.com:443#traffic-left",
+            "vless://00000000-0000-0000-0000-000000000020@example.com:443#expire-soon",
+            "vless://00000000-0000-0000-0000-000000000021@example.com:443#node with space",
+        ];
+        let payload = lines.join("\r\n");
+        let mut parsed = parse_subscription(payload.as_bytes()).expect("parsed");
+        let reference = reference_parse_subscription(payload.as_bytes()).expect("reference parsed");
+        assert_eq!(
+            subscription_signature(&parsed),
+            subscription_signature(&reference)
+        );
+
+        // Ensure the canonical fixtures actually exercise the fast path.
+        assert!(parsed.candidates.len() >= 10);
+
+        let base64_payload = payload.replace('\r', "");
+        let encoded = STANDARD.encode(base64_payload.as_bytes());
+        let parsed_b64 = parse_subscription(encoded.as_bytes()).expect("base64 parsed");
+        let reference_b64 =
+            reference_parse_subscription(encoded.as_bytes()).expect("base64 reference");
+        assert_eq!(
+            subscription_signature(&parsed_b64),
+            subscription_signature(&reference_b64)
+        );
+
+        // Randomised URI shapes exercise fast-path boundaries and fallbacks.
+        let fragments = [
+            "日本-1",
+            "%E6%97%A5%E6%9C%AC",
+            "%FF",
+            "香港",
+            "US node",
+            "",
+            "  ",
+            "a%0Ab",
+            "traffic-1",
+            "node with space",
+            "%F0%9F%87%AF%F0%9F%87%B5",
+        ];
+        let hosts = [
+            "node.example.com",
+            "EXAMPLE.COM",
+            "1.2.3.4",
+            "01.2.3.4",
+            "[2001:db8::1]",
+            "single",
+            "example..com",
+        ];
+        let ports = ["443", "8443", "0", "65535", "70000", "0443", ""];
+        let schemes = ["vless", "hysteria2", "hy2", "VLESS", "ss"];
+        let mut seed = 0x0fed_cba9_8765_4321_u64;
+        let mut fuzz_lines = Vec::new();
+        for index in 0..300 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pick = |seed: u64, len: usize| (seed >> 33) as usize % len;
+            let scheme = schemes[pick(seed, schemes.len())];
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let host = hosts[pick(seed, hosts.len())];
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let port = ports[pick(seed, ports.len())];
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let fragment = fragments[pick(seed, fragments.len())];
+            let user = if index % 17 == 0 {
+                ":pw"
+            } else {
+                "00000000-0000-0000-0000-000000000001"
+            };
+            let query = if index % 5 == 0 {
+                "?security=tls&type=ws&path=%2F"
+            } else {
+                ""
+            };
+            let line = if fragment.is_empty() && index % 2 == 0 {
+                format!("{scheme}://{user}@{host}:{port}{query}")
+            } else {
+                format!("{scheme}://{user}@{host}:{port}{query}#{fragment}")
+            };
+            fuzz_lines.push(line);
+        }
+        let fuzz_payload = fuzz_lines.join("\n");
+        let parsed_fuzz = parse_subscription(fuzz_payload.as_bytes()).expect("fuzz parsed");
+        let reference_fuzz =
+            reference_parse_subscription(fuzz_payload.as_bytes()).expect("fuzz reference");
+        assert_eq!(
+            subscription_signature(&parsed_fuzz),
+            subscription_signature(&reference_fuzz)
+        );
+        // Keep the parsed value live so the comparison above cannot be optimised away.
+        parsed.rejected.clear();
     }
 }

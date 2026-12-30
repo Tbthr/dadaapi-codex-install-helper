@@ -51,11 +51,15 @@ const TOOLS: [ToolDefinition; 2] = [
 ];
 
 pub async fn inspect_cli_tools() -> CliToolsOverview {
-    let node_version = command_version("node").await;
-    let npm_version = command_version(npm_command_name()).await;
+    let (node_version, npm_version, codex_version, claude_version) = tokio::join!(
+        command_version("node"),
+        command_version(npm_command_name()),
+        command_version(TOOLS[0].executable_name),
+        command_version(TOOLS[1].executable_name),
+    );
+    let versions = [codex_version, claude_version];
     let mut tools = Vec::with_capacity(TOOLS.len());
-    for definition in TOOLS {
-        let version = command_version(definition.executable_name).await;
+    for (definition, version) in TOOLS.into_iter().zip(versions) {
         tools.push(CliToolStatus {
             id: definition.id,
             display_name: definition.display_name.to_owned(),

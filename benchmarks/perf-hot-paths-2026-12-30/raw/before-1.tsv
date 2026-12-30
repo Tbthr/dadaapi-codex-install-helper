@@ -1,0 +1,10 @@
+proxy/parse_subscription_plain_500	1118157.2
+proxy/parse_subscription_base64_500	1322922.6
+proxy/parse_node_connection_config_500	1748740.4
+proxy/classify_region_500	318036.8
+discovery/normalize_windows_candidate_3	165.2
+discovery/infer_windows_app_id	259.8
+discovery/detect_installed_apps	512182268.8
+cli/inspect_cli_tools	142882620.8
+proxy/sort_candidates_500	39366000.0
+downloader/hash_file_64mb	204882750

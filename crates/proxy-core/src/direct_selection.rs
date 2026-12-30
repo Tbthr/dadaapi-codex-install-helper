@@ -161,7 +161,7 @@ where
             .filter(|node| node.activation_candidate() && self.connector.supports_node(node))
             .cloned()
             .collect();
-        candidates.sort_by_key(|node| (connection_complexity(node), node.index));
+        sort_candidates(&mut candidates);
         candidates.truncate(options.candidate_limit.max(1));
         if candidates.is_empty() {
             return Err(DirectSelectionError::NoSupportedNodes);
@@ -275,6 +275,10 @@ fn probe_handshake_timeout(probe_timeout: Duration) -> Duration {
 fn probe_connect_timeout(probe_timeout: Duration) -> Duration {
     let margin = Duration::from_millis(500).min(probe_timeout / 4);
     probe_timeout.saturating_sub(margin)
+}
+
+fn sort_candidates(candidates: &mut [ProxyNode]) {
+    candidates.sort_by_cached_key(|node| (connection_complexity(node), node.index));
 }
 
 fn connection_complexity(node: &ProxyNode) -> u8 {
@@ -526,6 +530,55 @@ mod tests {
             port: parsed.port().expect("server port"),
             uri: SecretNodeUri(uri.to_owned()),
         }
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -p proxy-core perf_candidate_ordering -- --ignored --nocapture"]
+    fn perf_candidate_ordering_500() {
+        let mut nodes = Vec::with_capacity(500);
+        for index in 1..=500usize {
+            let protocol = if index % 3 == 0 {
+                ProxyProtocol::Hysteria2
+            } else {
+                ProxyProtocol::Vless
+            };
+            let uri = match index % 3 {
+                0 => format!(
+                    "hysteria2://secret-{index}@edge{index}.example.net:8443?sni=edge{index}.example.net&obfs=salamander&obfs-password=obfs-{index}&mport=20000-30000"
+                ),
+                1 => format!(
+                    "vless://00000000-0000-0000-0000-{index:012}@node{index}.example.com:443?security=reality&type=tcp&sni=www.example.com&fp=chrome&pbk=abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890&sid=0123456789abcdef&flow=xtls-rprx-vision"
+                ),
+                _ => format!(
+                    "vless://00000000-0000-0000-0000-{index:012}@node{index}.example.com:443?security=tls&type=ws&path=%2Fws&host=edge{index}.example.com&sni=edge{index}.example.com"
+                ),
+            };
+            let parsed = Url::parse(&uri).expect("node URL");
+            nodes.push(ProxyNode {
+                index,
+                name: format!("node {index}"),
+                protocol,
+                region: NodeRegion::UnitedStates,
+                server: parsed.host_str().expect("host").to_owned(),
+                port: parsed.port().expect("port"),
+                uri: SecretNodeUri(uri),
+            });
+        }
+        let mut warmup = nodes.clone();
+        sort_candidates(&mut warmup);
+        std::hint::black_box(&warmup);
+
+        let mut best = f64::MAX;
+        for _ in 0..10 {
+            let mut candidates = nodes.clone();
+            candidates.sort_by_key(|left| std::cmp::Reverse(left.index));
+            let started = std::time::Instant::now();
+            sort_candidates(&mut candidates);
+            let ns = started.elapsed().as_nanos() as f64;
+            std::hint::black_box(&candidates);
+            best = best.min(ns);
+        }
+        println!("proxy/sort_candidates_500\t{best:.1}");
     }
 
     fn options() -> DirectSelectionOptions {

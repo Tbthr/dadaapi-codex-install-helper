@@ -3,8 +3,8 @@ use crate::{
     LocalProxyError, NodeConnectionConfig, NodeConnector, ProxyNode,
 };
 use async_trait::async_trait;
+use ring::digest::{digest, SHA256};
 use rsteria2::{Config, ReconnectableClient};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -28,7 +28,8 @@ impl Hysteria2NodeConnector {
         let NodeConnectionConfig::Hysteria2(config) = parsed else {
             return Err(connector_error("节点协议不是 Hysteria2"));
         };
-        let key: [u8; 32] = Sha256::digest(node.uri.expose().as_bytes()).into();
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(digest(&SHA256, node.uri.expose().as_bytes()).as_ref());
         let mut clients = self.clients.lock().await;
         if let Some(client) = clients.get(&key) {
             return Ok(client.clone());

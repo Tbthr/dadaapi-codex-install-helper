@@ -8,9 +8,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
 use reqwest::Client;
+use ring::digest::{digest, SHA256};
 use route_catalog::SubscriptionPayload;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -488,7 +488,7 @@ fn validate_encrypted_routes(
     if manifest.route_size != routes.len() as u64 {
         return Err(RouteBundleError::RouteSizeMismatch);
     }
-    let hash = encode_hex(&Sha256::digest(routes));
+    let hash = encode_hex(digest(&SHA256, routes).as_ref());
     if hash != manifest.route_sha256 {
         return Err(RouteBundleError::RouteHashMismatch);
     }
@@ -581,7 +581,7 @@ fn save_cached_bundle(
 ) -> Result<(), RouteBundleError> {
     create_private_cache_directory(cache_directory)?;
     let payload = encode_cache(bundle)?;
-    let digest = encode_hex(&Sha256::digest(&payload));
+    let digest = encode_hex(digest(&SHA256, &payload).as_ref());
     let target = cache_directory.join(format!("route-{}.{}", &digest[..24], CACHE_EXTENSION));
     if target.is_file() {
         cleanup_old_cache_generations(cache_directory);
@@ -1082,7 +1082,7 @@ mod tests {
             generated_at,
             expires_at: generated_at + ChronoDuration::hours(72),
             route_file: ROUTE_FILE_NAME.to_owned(),
-            route_sha256: encode_hex(&Sha256::digest(&routes)),
+            route_sha256: encode_hex(digest(&SHA256, &routes).as_ref()),
             route_size: routes.len() as u64,
             encryption: "xchacha20poly1305".to_owned(),
             key_id: "v1".to_owned(),
